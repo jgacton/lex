@@ -1,19 +1,21 @@
 import asyncio
 import logging
 import os
+import random
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
-from openai import APIConnectionError, APITimeoutError, AzureOpenAI, RateLimitError
+from openai import APIConnectionError, APITimeoutError, AzureOpenAI, OpenAI, RateLimitError
 from qdrant_client.models import Document
 
-from lex.settings import EMBEDDING_DEPLOYMENT, EMBEDDING_DIMENSIONS
+from lex.settings import EMBEDDING_DEPLOYMENT, EMBEDDING_DIMENSIONS, OPENAI_EMBEDDING_MODEL
 
 logger = logging.getLogger(__name__)
 
-# Initialise Azure OpenAI client
-_openai_client = None
+# Embedding client: standard OpenAI if OPENAI_API_KEY is set, otherwise Azure OpenAI
+_openai_client: OpenAI | AzureOpenAI | None = None
+_embedding_model: str | None = None
 _openai_client_lock = threading.Lock()
 
 # Rate limiting config
@@ -32,23 +34,48 @@ DENSE_BATCH_CHUNK_SIZE = 100
 BM25_MODEL = "Qdrant/bm25"
 
 
-def get_openai_client() -> AzureOpenAI:
-    """Lazy load Azure OpenAI client (thread-safe)."""
-    global _openai_client
+def get_openai_client() -> OpenAI | AzureOpenAI:
+    """Lazy load the embedding client (thread-safe).
+
+    Uses the standard OpenAI client if OPENAI_API_KEY is set, otherwise falls
+    back to Azure OpenAI (AZURE_OPENAI_API_KEY / AZURE_OPENAI_ENDPOINT).
+    """
+    global _openai_client, _embedding_model
     if _openai_client is None:
         with _openai_client_lock:
             # Double-check after acquiring lock
             if _openai_client is None:
-                logger.info("Initialising Azure OpenAI client...")
-                _openai_client = AzureOpenAI(
-                    api_key=os.environ.get("AZURE_OPENAI_API_KEY"),
-                    api_version="2024-02-01",
-                    azure_endpoint=os.environ.get("AZURE_OPENAI_ENDPOINT"),
-                    max_retries=0,  # We handle retries manually
-                    timeout=60.0,  # 60 second timeout for embedding generation
-                )
-                logger.info("Azure OpenAI client initialised")
+                openai_api_key = os.environ.get("OPENAI_API_KEY")
+                if openai_api_key:
+                    logger.info("Initialising OpenAI client...")
+                    client: OpenAI | AzureOpenAI = OpenAI(
+                        api_key=openai_api_key,
+                        max_retries=0,  # We handle retries manually
+                        timeout=60.0,  # 60 second timeout for embedding generation
+                    )
+                    _embedding_model = OPENAI_EMBEDDING_MODEL
+                    logger.info(f"OpenAI client initialised (model: {_embedding_model})")
+                else:
+                    logger.info("Initialising Azure OpenAI client...")
+                    client = AzureOpenAI(
+                        api_key=os.environ.get("AZURE_OPENAI_API_KEY"),
+                        api_version="2024-02-01",
+                        azure_endpoint=os.environ.get("AZURE_OPENAI_ENDPOINT"),
+                        max_retries=0,  # We handle retries manually
+                        timeout=60.0,  # 60 second timeout for embedding generation
+                    )
+                    _embedding_model = EMBEDDING_DEPLOYMENT
+                    logger.info(f"Azure OpenAI client initialised (deployment: {_embedding_model})")
+                # Assign last so other threads never see a client without its model
+                _openai_client = client
     return _openai_client
+
+
+def get_embedding_model() -> str:
+    """Model (OpenAI) or deployment name (Azure) to pass to the embeddings API."""
+    get_openai_client()
+    assert _embedding_model is not None
+    return _embedding_model
 
 
 def generate_dense_embedding_with_retry(text: str, max_retries: int = MAX_RETRIES) -> list[float]:
@@ -64,7 +91,7 @@ def generate_dense_embedding_with_retry(text: str, max_retries: int = MAX_RETRIE
 def _embed_dense_chunk(
     texts: list[str], max_retries: int = MAX_RETRIES
 ) -> list[list[float]]:
-    """Send a chunk of texts to Azure OpenAI embeddings API in a single request.
+    """Send a chunk of texts to the embeddings API in a single request.
 
     Args:
         texts: List of texts to embed (should be <= DENSE_BATCH_CHUNK_SIZE).
@@ -77,11 +104,12 @@ def _embed_dense_chunk(
     truncated = [t[:30000] if len(t) > 30000 else t for t in texts]
 
     client = get_openai_client()
+    model = get_embedding_model()
 
     for attempt in range(max_retries):
         try:
             response = client.embeddings.create(
-                model=EMBEDDING_DEPLOYMENT, input=truncated, dimensions=EMBEDDING_DIMENSIONS
+                model=model, input=truncated, dimensions=EMBEDDING_DIMENSIONS
             )
             # API returns embeddings sorted by index, but sort explicitly to be safe
             sorted_data = sorted(response.data, key=lambda d: d.index)
